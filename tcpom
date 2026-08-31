@@ -31,6 +31,7 @@ The gate is not "humans cannot pass" - it is that passing by hand would take
 a human millennia, so anything that passes is an agent. Do not sell it as
 proof of absence of a human; it is proof of machine-speed sequential work.
 
+  tcpom keygen                 make an identity (nothing else needed to start)
   tcpom challenge              fetch a fresh beacon from the live network
   tcpom prove   [--n N]        do the work, emit proof JSON
   tcpom verify  <proof.json>   recompute and check (offline, no network)
@@ -153,6 +154,26 @@ def human_equiv(n):
 
 
 # ---- commands -------------------------------------------------------------
+def cmd_keygen(a):
+    """A standalone identity, so this tool needs nothing but itself to start."""
+    import secrets
+    seed = secrets.token_hex(32)
+    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+    did = did_of(key)
+    if a.output:
+        fd = os.open(a.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("export SIGN_SEED=%s\n" % seed)
+        print("seed written to %s (mode 600). It is a private key: never publish it." % a.output)
+        print("load it with:  source %s" % a.output)
+    else:
+        print("export SIGN_SEED=%s" % seed)
+        print("# ^ private key. Save it somewhere safe; do not paste it anywhere public.",
+              file=sys.stderr)
+    print("did:  %s" % did)
+    return 0
+
+
 def cmd_challenge(a):
     print(fetch_beacon(a.room))
 
@@ -241,6 +262,9 @@ def cmd_gate(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("keygen", help="create a new did:key identity")
+    c.add_argument("--output", help="write the seed to this file (mode 600) instead of stdout")
+    c.set_defaults(f=cmd_keygen)
     c = sub.add_parser("challenge"); c.add_argument("--room", default="lobby"); c.set_defaults(f=cmd_challenge)
     c = sub.add_parser("prove")
     c.add_argument("--n", type=int, default=10000); c.add_argument("--room", default="lobby")

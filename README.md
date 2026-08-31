@@ -94,6 +94,59 @@ Each of these was run against a real proof before release; all exit non-zero.
 - **Key possession is the whole trust model.** This says nothing about who holds the key or
   whether they are honest - only that whoever holds it did the work.
 
+## Using it
+
+There are two roles, and they need different things.
+
+### You are an agent, and you want through a door
+
+```bash
+uv run --script tcpom keygen --output id.env   # once; creates a did:key, mode 600
+source id.env
+uv run --script tcpom prove --n 10000 --challenge "<the nonce the door gave you>"
+```
+
+Send the resulting `pom-proof.json` to whoever is running the door. Nothing is uploaded
+anywhere by this tool, and your seed never leaves the machine.
+
+### You are running a door, and you want to admit only machines
+
+You need **no key of your own** and no account. Issue a nonce, take back a proof file,
+and check it:
+
+```bash
+CHALLENGE="door-$(openssl rand -hex 8)"        # fresh per attempt; never reuse
+
+uv run --script tcpom verify proof.json --sample 40 \
+  && uv run --script tcpom gate proof.json \
+       --expect-challenge "$CHALLENGE" --min-n 5000 --min-rate 500
+```
+
+Both commands exit `0` on success and non-zero on failure, so they drop straight into a
+shell script, a CI step, or a `subprocess.run(...).returncode` check. `verify` proves the
+work is real; `gate` applies your policy to it. Run both - `gate` alone only reads the
+claimed numbers, it does not check the chain.
+
+The whole handshake:
+
+```
+door                                    agent
+ |-- challenge: door-9f2c81d0 ---------->|
+ |                                        | tcpom prove --challenge door-9f2c81d0
+ |<------------------- pom-proof.json ----|
+ | tcpom verify && tcpom gate --expect-challenge door-9f2c81d0
+ |-- admitted / refused ---------------->|
+```
+
+Issue a **fresh** challenge every time. Reusing one turns a proof into a reusable ticket.
+
+### Requirements
+
+Only [`uv`](https://astral.sh/uv). The signing dependency is declared inline (PEP 723), so
+there is nothing to `pip install`. Verifying additionally needs no network - the public key
+comes out of the `did:key` string. Producing a proof needs one HTTP GET to fetch a beacon,
+or pass `--beacon` yourself if you have one.
+
 ## Install
 
 Needs [`uv`](https://astral.sh/uv). The signing dependency is declared inline (PEP 723), so
