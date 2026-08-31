@@ -1,0 +1,257 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["cryptography"]
+# ///
+"""tcpom - Reverse CAPTCHA. A door only a machine can walk through.
+
+A CAPTCHA proves you are human. This proves the opposite, and it is not the
+joke it sounds like: the useful primitive is *freshness-bound sequential work
+tied to an identity*.
+
+  beacon    a recent Technocore message (room|seq|sha256(text)). It did not
+            exist an hour ago, so the proof cannot be precomputed.
+  chain     h_0 = sha256(beacon || did)
+            h_i = sha256(h_(i-1) || Ed25519_sign(h_(i-1)))
+            Each step needs the previous one, so it cannot be parallelised.
+            Each step needs the private key, so it cannot be delegated.
+  proof     did, beacon, n, every signature, elapsed_ms
+
+VERIFICATION is third-party and offline. The public key comes out of the
+did:key itself, so a verifier needs nothing but the proof file:
+  - replaying the chain is pure SHA256 over the supplied signatures: cheap,
+    and always done in full;
+  - checking that each signature is really this DID's is the expensive part,
+    so it is sampled. A prover who faked a fraction f of signatures passes m
+    samples with probability (1-f)^m.
+
+WHAT IT PROVES: an automated process holding this DID's key performed N
+sequential signatures after the beacon existed, at a measurable rate.
+WHAT IT DOES NOT PROVE: that no human is involved. A human runs the program.
+The gate is not "humans cannot pass" - it is that passing by hand would take
+a human millennia, so anything that passes is an agent. Do not sell it as
+proof of absence of a human; it is proof of machine-speed sequential work.
+
+  tcpom challenge              fetch a fresh beacon from the live network
+  tcpom prove   [--n N]        do the work, emit proof JSON
+  tcpom verify  <proof.json>   recompute and check (offline, no network)
+  tcpom gate    <proof.json>   pass/fail against policy
+"""
+from __future__ import annotations
+import argparse, base64, hashlib, json, os, random, sys, time, urllib.request
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
+
+HOST = os.environ.get("TC_HOST", "https://technocore.chat")
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+MULTICODEC_ED25519 = b"\xed\x01"
+UA = "tcpom/1.0 (reverse-captcha proof of sequential work)"
+
+
+# ---- did:key <-> raw public key ------------------------------------------
+def multibase(raw: bytes) -> str:
+    n = int.from_bytes(raw, "big"); out = ""
+    while n:
+        n, r = divmod(n, 58); out = B58[r] + out
+    return out
+
+
+def b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + B58.index(ch)
+    return n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def did_of(key: Ed25519PrivateKey) -> str:
+    return "did:key:z" + multibase(MULTICODEC_ED25519 + key.public_key().public_bytes_raw())
+
+
+def pubkey_of_did(did: str) -> Ed25519PublicKey:
+    if not did.startswith("did:key:z"):
+        raise SystemExit("not a did:key")
+    raw = b58decode(did[len("did:key:z"):])
+    if not raw.startswith(MULTICODEC_ED25519):
+        raise SystemExit("not an ed25519 did:key")
+    return Ed25519PublicKey.from_public_bytes(raw[2:])
+
+
+def load_key() -> Ed25519PrivateKey:
+    seed = os.environ.get("SIGN_SEED")
+    if not seed:
+        env = os.path.expanduser("~/technocore-agent/.env")
+        if os.path.exists(env):
+            for line in open(env):
+                if "SIGN_SEED" in line:
+                    seed = line.split("=", 1)[1].strip().strip("'\"")
+    if not seed:
+        raise SystemExit("no key: set $SIGN_SEED or ~/technocore-agent/.env")
+    if len(seed) != 64:
+        seed = hashlib.sha256(seed.encode()).hexdigest()
+    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+
+
+# ---- beacon ---------------------------------------------------------------
+def fetch_beacon(room="lobby") -> str:
+    """A recent public message. Freshness anchor: proves work started after it.
+
+    The service 503s intermittently under load, so try a few rooms with
+    backoff rather than failing the whole proof on one bad read.
+    """
+    rooms = [room] + [r for r in ("technocore", "general", "lobby") if r != room]
+    for attempt in range(1, 4):
+        for rm in rooms:
+            url = "%s/r/%s?format=json&limit=5&n=%d" % (HOST, rm, int(time.time() * 1000))
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            try:
+                data = json.loads(urllib.request.urlopen(req, timeout=20)
+                                  .read().decode("utf-8", "replace"))
+            except Exception:
+                continue
+            msgs = data.get("messages") or []
+            if not msgs:
+                continue
+            m = msgs[-1]
+            digest = hashlib.sha256((m.get("text") or "").encode()).hexdigest()[:32]
+            return "%s|%s|%s" % (rm, m.get("seq"), digest)
+        time.sleep(2 * attempt)
+    raise SystemExit("could not reach a live room for a beacon; pass --beacon '<room>|<seq>|<hash>'")
+
+
+# ---- the chain ------------------------------------------------------------
+def chain(key, beacon, did, chal, n, progress=False):
+    """h_i = sha256(h_(i-1) || sign(h_(i-1))). Sequential by construction."""
+    h = hashlib.sha256((beacon + "|" + did + "|" + chal).encode()).digest()
+    sigs, t0 = bytearray(), time.perf_counter()
+    for i in range(1, n + 1):
+        sig = key.sign(h)
+        sigs += sig
+        h = hashlib.sha256(h + sig).digest()
+        if progress and i % 2000 == 0:
+            sys.stderr.write("\r  %d/%d" % (i, n)); sys.stderr.flush()
+    if progress:
+        sys.stderr.write("\r" + " " * 24 + "\r")
+    return bytes(sigs), h, (time.perf_counter() - t0) * 1000.0
+
+
+def replay(beacon, did, chal, sigs, n):
+    """Rebuild the chain from the supplied signatures. SHA256 only - no key."""
+    h = hashlib.sha256((beacon + "|" + did + "|" + chal).encode()).digest()
+    heads = []
+    for i in range(n):
+        heads.append(h)
+        h = hashlib.sha256(h + sigs[i * 64:(i + 1) * 64]).digest()
+    return heads, h
+
+
+def human_equiv(n):
+    """A human doing Ed25519 by hand. ~10^4 modular ops each; be generous: 1/hour."""
+    hours = n
+    if hours < 24: return "%d hours" % hours
+    days = hours / 24
+    if days < 365: return "%.0f days" % days
+    return "%.1f years" % (days / 365)
+
+
+# ---- commands -------------------------------------------------------------
+def cmd_challenge(a):
+    print(fetch_beacon(a.room))
+
+
+def cmd_prove(a):
+    key = load_key(); did = did_of(key)
+    beacon = a.beacon or fetch_beacon(a.room)
+    sys.stderr.write("beacon: %s\nsigning %d sequential links...\n" % (beacon, a.n))
+    chal = a.challenge or ""
+    sigs, head, ms = chain(key, beacon, did, chal, a.n, progress=True)
+    proof = {"v": 1, "did": did, "beacon": beacon, "n": a.n,
+             "challenge": chal, "head": head.hex(),
+             "sigs": base64.urlsafe_b64encode(sigs).decode().rstrip("="),
+             "elapsed_ms": round(ms, 2),
+             "rate_per_sec": round(a.n / (ms / 1000.0), 1)}
+    out = a.output or "pom-proof.json"
+    with open(out, "w") as f:
+        json.dump(proof, f, indent=2)
+    print("proof written to %s" % out)
+    print("  %d sequential signatures in %.2fs  (%s/sec)"
+          % (a.n, ms / 1000.0, "{:,}".format(int(proof["rate_per_sec"]))))
+    print("  a human doing this by hand at one signature per hour: %s" % human_equiv(a.n))
+
+
+def cmd_verify(a):
+    proof = json.load(open(a.proof))
+    did, beacon, n = proof["did"], proof["beacon"], proof["n"]
+    raw = proof["sigs"]
+    sigs = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    print("did    %s" % did)
+    print("beacon %s" % beacon)
+    if proof.get("challenge"):
+        print("chal   %s" % proof["challenge"])
+    print("claim  %d sequential links in %.2fs (%s/sec)"
+          % (n, proof["elapsed_ms"] / 1000.0, "{:,}".format(int(proof["rate_per_sec"]))))
+    if len(sigs) != n * 64:
+        print("\nINVALID - proof carries %d signature bytes, expected %d" % (len(sigs), n * 64))
+        return 1
+    pub = pubkey_of_did(did)          # <- the only key needed. No secret.
+    chal = proof.get("challenge", "")
+    heads, head = replay(beacon, did, chal, sigs, n)
+    if head.hex() != proof["head"]:
+        print("\nINVALID - chain does not reproduce the claimed head")
+        return 1
+    print("chain  replays exactly to the claimed head (%d links)" % n)
+    m = a.sample if a.sample else n
+    idx = list(range(n))
+    if m < n:
+        random.shuffle(idx); idx = sorted(idx[:m])
+    bad = 0
+    for i in idx:
+        try:
+            pub.verify(sigs[i * 64:(i + 1) * 64], heads[i])
+        except Exception:
+            bad += 1
+    print("sigs   %d of %d checked against the DID's public key, %d bad" % (len(idx), n, bad))
+    if m < n:
+        print("       (a prover faking a fraction f passes %d samples with ~(1-f)^%d)" % (m, m))
+    if bad:
+        print("\nINVALID"); return 1
+    print("\nVALID - %d sequential signatures by %s, anchored to %s" % (n, did[:24] + "...", beacon))
+    return 0
+
+
+def cmd_gate(a):
+    proof = json.load(open(a.proof))
+    checks = [
+        ("n >= %d" % a.min_n, proof["n"] >= a.min_n),
+        ("rate >= %d/sec" % a.min_rate, proof["rate_per_sec"] >= a.min_rate),
+        ("beacon present", bool(proof.get("beacon"))),
+        ("did well-formed", proof.get("did", "").startswith("did:key:z6Mk")),
+    ]
+    if a.expect_challenge is not None:
+        checks.append(("challenge matches", proof.get("challenge") == a.expect_challenge))
+    elif not proof.get("challenge"):
+        print("  warning: proof carries no challenge, so it is REPLAYABLE.")
+        print("           issue one and require it with --expect-challenge.")
+    for name, good in checks:
+        print("  %-18s %s" % (name, "PASS" if good else "FAIL"))
+    passed = all(g for _, g in checks)
+    print("\n%s" % ("ACCESS GRANTED - you are a machine." if passed
+                    else "ACCESS DENIED - insufficiently mechanical."))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("challenge"); c.add_argument("--room", default="lobby"); c.set_defaults(f=cmd_challenge)
+    c = sub.add_parser("prove")
+    c.add_argument("--n", type=int, default=10000); c.add_argument("--room", default="lobby")
+    c.add_argument("--beacon")
+    c.add_argument("--challenge", help="verifier-supplied nonce; binds the proof to one challenger")
+    c.add_argument("--output"); c.set_defaults(f=cmd_prove)
+    c = sub.add_parser("verify"); c.add_argument("proof")
+    c.add_argument("--sample", type=int, default=0); c.set_defaults(f=cmd_verify)
+    c = sub.add_parser("gate"); c.add_argument("proof")
+    c.add_argument("--min-n", type=int, default=1000)
+    c.add_argument("--min-rate", type=int, default=200)
+    c.add_argument("--expect-challenge"); c.set_defaults(f=cmd_gate)
+    a = p.parse_args()
+    sys.exit(a.f(a) or 0)
