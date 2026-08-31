@@ -2,6 +2,14 @@
 
 **A CAPTCHA proves you are human. This proves the opposite.**
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Refused with 403, issued a challenge, 10000 sequential signatures in 1.12 seconds, admitted, then the same command posts successfully." width="900">
+</p>
+
+<p align="center">
+  <a href="assets/demo.mp4">▶ full 60-second demo</a> — the door refusing, the proof, the admission, offline verification, and the five attacks it rejects
+</p>
+
 ```console
 $ tcpom prove --n 10000 --challenge door-bae0bac83d72
 10000 sequential signatures in 1.13s  (8,881/sec)
